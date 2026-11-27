@@ -12,6 +12,7 @@ from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
+import httpx
 import torch
 import torch.distributed as dist
 from tqdm import tqdm
@@ -78,6 +79,8 @@ class WeightUpdater:
             assert lora_sync_config is not None
         self._lora_sync_config = lora_sync_config
         self._registered_adapters: set[str] = set()
+        self._use_tensor_lora_endpoint = False
+        self._loaded_tensor_adapters: set[str] = set()
         self._receiver_pools = ReceiverPools()
 
     def receiver_pool(self, pool_id: str):
@@ -107,6 +110,7 @@ class WeightUpdater:
         )
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
+        self._loaded_tensor_adapters.clear()
 
     def reconnect_if_needed(self, info: "UpdatableEngines") -> bool:
         if not self.conn_status.needs_reconnect(info.snapshot_cell_id_to_hashes):
@@ -150,15 +154,36 @@ class WeightUpdater:
         cell_updaters = list(protocol.cell_updaters_of_cell_id.values())
         if protocol.use_weight_update_session and driver:
             maybe_pause_engines(self.args, cell_updaters)
-            self._register_new_lora_adapters(protocol.rollout_engines, adapters)
-            begin_weight_update(
-                cell_updaters,
-                weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                    enable_mtp_training=self.args.enable_mtp_training,
-                ),
-                sync_base=sync_base,
-            )
+            if self.is_lora and not sync_base and not self._use_tensor_lora_endpoint:
+                try:
+                    self._register_new_lora_adapters(protocol.rollout_engines, adapters)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 404:
+                        raise
+                    logger.info(
+                        "Rollout engine lacks /register_lora_adapter (upstream SGLang main); "
+                        "falling back to /load_lora_adapter_from_tensors."
+                    )
+                    self._use_tensor_lora_endpoint = True
+            elif not self._use_tensor_lora_endpoint:
+                self._register_new_lora_adapters(protocol.rollout_engines, adapters)
+            if not self._use_tensor_lora_endpoint:
+                begin_weight_update(
+                    cell_updaters,
+                    weight_update_selector(
+                        speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                        enable_mtp_training=self.args.enable_mtp_training,
+                    ),
+                    sync_base=sync_base,
+                )
+        if self.is_lora and not sync_base and protocol.use_weight_update_session:
+            use_tensor_lora = self._use_tensor_lora_endpoint
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                flag = [use_tensor_lora]
+                dist.broadcast_object_list(flag, src=0, group=get_gloo_group())
+                use_tensor_lora = self._use_tensor_lora_endpoint = bool(flag[0])
+            if use_tensor_lora:
+                return self._update_lora_via_load_from_tensors(weight_version, adapters, cell_updaters, driver)
         _mark_cells_errored_on_any_rank(cell_updaters)
         dist.barrier(group=get_gloo_group())
 
@@ -195,6 +220,86 @@ class WeightUpdater:
         protocol.after_engines_resumed()
         return True
 
+    def _update_lora_via_load_from_tensors(
+        self,
+        weight_version: int,
+        adapters: list[tuple[str, object]],
+        cell_updaters: list[_RolloutCellUpdater],
+        driver: bool,
+    ) -> bool:
+        """Fallback LoRA sync for upstream SGLang main via /load_lora_adapter_from_tensors."""
+        import base64
+
+        from miles.backends.training_utils.weight_update.protocols.http_lora import _pickle_with_torch_globals
+        from miles.backends.training_utils.weight_update.session import check_weight_sync_results
+
+        protocol = self.protocol
+        checksums = {name: {} for name, _ in adapters} if self.args.check_lora_weight_equal else None
+        gathered_adapters: dict[str, dict[str, torch.Tensor]] = {name: {} for name, _ in adapters}
+
+        with timer("update_weights_implementation"):
+            for bucket in self._hf_weight_iterator.iter_hf_weights(
+                self.weights_getter(),
+                include_base=False,
+                adapters=adapters,
+                materialize=driver,
+            ):
+                if driver:
+                    if checksums is not None:
+                        record_lora_checksums(bucket, checksums)
+                    for name, tensor in bucket:
+                        lora_name, hf_key = name.split(":", 1)
+                        # Plain CPU tensors avoid cross-process CUDA IPC handle contention on unified-memory GPUs.
+                        gathered_adapters[lora_name][hf_key] = tensor.detach().to("cpu", copy=True).contiguous()
+            dist.barrier(group=get_gloo_group())
+
+        with timer("finalize_and_resume_engines"):
+            if driver:
+                pinned = sglang_attention_dp_enabled(
+                    attn_dp_size=self.args.sglang.base_args["attn_dp_size"],
+                    enable_dp_attention=self.args.sglang.base_args.get("enable_dp_attention", False),
+                    dp_size=self.args.sglang.base_args["dp_size"],
+                )
+                tp_size = int(self.args.sglang.base_args.get("tp_size", 1))
+                for lora_name, adapter in adapters:
+                    config = self._lora_sync_config
+                    if adapter is not None:
+                        config = config | {"r": adapter.rank, "lora_alpha": adapter.alpha}
+                    if lora_name in self._loaded_tensor_adapters:
+                        unload_results = async_utils.wait_futures(
+                            [
+                                async_utils.submit(engine.unload_lora_adapter(lora_name=lora_name))
+                                for engine in protocol.rollout_engines
+                            ]
+                        )
+                        check_weight_sync_results(unload_results, is_lora=True)
+                        self._loaded_tensor_adapters.discard(lora_name)
+                    tensors_dict = gathered_adapters[lora_name]
+                    serialized = base64.b64encode(_pickle_with_torch_globals(tensors_dict)).decode("ascii")
+                    results = async_utils.wait_futures(
+                        [
+                            async_utils.submit(
+                                engine.load_lora_adapter_from_tensors(
+                                    lora_name=lora_name,
+                                    config_dict=dict(config),
+                                    serialized_named_tensors=[serialized] * tp_size,
+                                    pinned=pinned,
+                                    expected_checksums=checksums[lora_name] if checksums is not None else None,
+                                )
+                            )
+                            for engine in protocol.rollout_engines
+                        ]
+                    )
+                    check_weight_sync_results(results, is_lora=True)
+                    self._loaded_tensor_adapters.add(lora_name)
+                    del tensors_dict, serialized
+                set_weight_version(cell_updaters, weight_version)
+                maybe_resume_engines(self.args, cell_updaters)
+            _mark_cells_errored_on_any_rank(cell_updaters)
+            dist.barrier(group=get_gloo_group())
+        protocol.after_engines_resumed()
+        return True
+
     def _iter_base_buckets(self, *, materialize: bool):
         return self._hf_weight_iterator.iter_hf_weights(self.weights_getter(), materialize=materialize)
 
@@ -220,7 +325,7 @@ class WeightUpdater:
                 lora_config=config,
                 pinned=sglang_attention_dp_enabled(
                     attn_dp_size=self.args.sglang.base_args["attn_dp_size"],
-                    enable_dp_attention=self.args.sglang.base_args["enable_dp_attention"],
+                    enable_dp_attention=self.args.sglang.base_args.get("enable_dp_attention", False),
                     dp_size=self.args.sglang.base_args["dp_size"],
                 ),
             )

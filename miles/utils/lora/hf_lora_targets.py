@@ -377,10 +377,9 @@ _HF_LORA_MODELS = {
         unwrap_text_config=True,
         default_train_unembed=True,
     ),
-    # Inkling 2 Small and the looped Inkling 2 Mini share one layout. SGLang has no LoRA path for the looped model
-    # (main and sgl-project/sglang#51926 adapt neither its fused qkvr nor its routed experts)
+    # Inkling 2 Small and the looped Inkling 2 Mini share one layout; SGLang serves adapters for both.
     "inkling2": _INKLING2,
-    "inkling2_loop": replace(_INKLING2, engine_serves_adapters=False),
+    "inkling2_loop": _INKLING2,
 }
 
 

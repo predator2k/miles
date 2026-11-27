@@ -345,6 +345,10 @@ class SGLangApiClient:
             "load_lora_adapter", {"lora_name": lora_name, "lora_path": lora_path, "pinned": pinned, "upsert": upsert}
         )
 
+    async def unload_lora_adapter(self, lora_name: str):
+        """Unload a loaded LoRA adapter by name."""
+        return await self._make_request("unload_lora_adapter", {"lora_name": lora_name})
+
     async def release_memory_occupation(self, tags: list[str] = None):
         """Release memory occupation. Available tags: weights, kv_cache."""
         await self.flush_cache()

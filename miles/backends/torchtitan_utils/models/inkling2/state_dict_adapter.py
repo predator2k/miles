@@ -38,9 +38,9 @@ def _per_shard(tensor: torch.Tensor, fn, shape: tuple[int, ...]) -> torch.Tensor
     ):
         raise NotImplementedError(f"cannot reshape an expert tensor placed as {tensor.placements}")
     local = fn(tensor.to_local())
-    stride = torch.empty(shape, device="meta").stride()
+    # Dim-0 sharding leaves inner strides identical to local.stride(), so views need no extra copy.
     return DTensor.from_local(
-        local, tensor.device_mesh, tensor.placements, run_check=False, shape=shape, stride=stride
+        local, tensor.device_mesh, tensor.placements, run_check=False, shape=shape, stride=local.stride()
     )
 
 
@@ -54,12 +54,49 @@ def _w13_to_hf(w13_E2FD: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _w13_to_hf_inplace_target(w13_E2FD: torch.Tensor) -> torch.Tensor:
+    """Zero-copy [E, 2F, D] load target aliasing w13's contiguous storage for in-place DCP reads."""
+    experts, _, hidden, dim = w13_E2FD.shape
+    return _per_shard(
+        w13_E2FD,
+        lambda t: (
+            t.view(t.shape[0], 2 * hidden, dim)
+            if t.is_contiguous()
+            else torch.empty((t.shape[0], 2 * hidden, dim), dtype=t.dtype, device=t.device)
+        ),
+        (experts, 2 * hidden, dim),
+    )
+
+
 def _w13_from_hf(w13_E2FD_hf: torch.Tensor) -> torch.Tensor:
     experts, two_hidden, dim = w13_E2FD_hf.shape
     hidden = two_hidden // 2
     return _per_shard(
         w13_E2FD_hf,
-        lambda t: t.view(t.shape[0], hidden, 2, dim).permute(0, 2, 1, 3).contiguous(),
+        lambda t: t.view(t.shape[0], hidden, 2, dim).permute(0, 2, 1, 3),
+        (experts, 2, hidden, dim),
+    )
+
+
+def _deinterleave_w13_local_inplace(t: torch.Tensor, hidden: int, dim: int, chunk: int = 16) -> torch.Tensor:
+    if t.device.type == "meta" or not t.is_contiguous():
+        return t.view(t.shape[0], hidden, 2, dim).permute(0, 2, 1, 3)
+    out = t.view(t.shape[0], 2, hidden, dim)
+    with torch.no_grad():
+        for start in range(0, t.shape[0], chunk):
+            end = min(start + chunk, t.shape[0])
+            tmp = t[start:end].view(end - start, hidden, 2, dim).permute(0, 2, 1, 3).contiguous()
+            out[start:end].copy_(tmp)
+    return out
+
+
+def _w13_from_hf_inplace(w13_E2FD_hf: torch.Tensor) -> torch.Tensor:
+    """De-interleave [E, 2F, D] -> [E, 2, F, D] in-place in small expert chunks (~85 MB peak)."""
+    experts, two_hidden, dim = w13_E2FD_hf.shape
+    hidden = two_hidden // 2
+    return _per_shard(
+        w13_E2FD_hf,
+        lambda t: _deinterleave_w13_local_inplace(t, hidden, dim),
         (experts, 2, hidden, dim),
     )
 
@@ -100,20 +137,26 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                 return f"layers.{layer}.{titan}"
         return f"layers.{layer}.{rest}"
 
-    def to_hf(self, state_dict: dict, **kwargs) -> dict:
+    def to_hf(self, state_dict: dict, *, in_place_load: bool = False, **kwargs) -> dict:
         hf = {}
         for key, value in state_dict.items():
             hf_key = self.to_hf_key(key)
             if hf_key is None:
                 continue
-            hf[hf_key] = _w13_to_hf(value) if hf_key.endswith(".mlp.experts.w13_weight") else value
+            if hf_key.endswith(".mlp.experts.w13_weight"):
+                hf[hf_key] = _w13_to_hf_inplace_target(value) if in_place_load else _w13_to_hf(value)
+            else:
+                hf[hf_key] = value
         return hf
 
-    def from_hf(self, hf_state_dict: dict, **kwargs) -> dict:
+    def from_hf(self, hf_state_dict: dict, *, in_place_load: bool = False, **kwargs) -> dict:
         state = {}
         for key, value in hf_state_dict.items():
             titan_key = self.from_hf_key(key)
             if titan_key is None:
                 continue
-            state[titan_key] = _w13_from_hf(value) if key.endswith(".mlp.experts.w13_weight") else value
+            if key.endswith(".mlp.experts.w13_weight"):
+                state[titan_key] = _w13_from_hf_inplace(value) if in_place_load else _w13_from_hf(value)
+            else:
+                state[titan_key] = value
         return state

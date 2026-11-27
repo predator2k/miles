@@ -278,14 +278,25 @@ def test_the_weight_sync_carries_the_adapters_merged_into_the_base(tmp_path, cpu
         torch.testing.assert_close(base(tokens, positions), adapted, atol=0.05, rtol=0.05)
 
 
-def test_only_mini_with_engines_off_adapters_syncs_merged_weights(tmp_path):
+def test_only_models_without_adapter_serving_sync_merged_weights(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from miles.utils.lora import hf_lora_targets
     from tests.fast.backends.inkling2_tiny import write_checkpoint_config
 
     mini = load_hf_config(write_checkpoint_config(tmp_path / "mini"))
     small = load_hf_config(write_checkpoint_config(tmp_path / "small", model_type="inkling2"))
     args = dict(lora_rank=8, lora_alpha=16.0, lora_adapter_path=None, lora_train_only=True)
-    assert hf_weight_iterator.merge_lora_scale(Namespace(**args), mini) == 2.0
+    # Both Inkling 2 Small and the looped Mini are served as live adapters by default.
+    assert hf_weight_iterator.merge_lora_scale(Namespace(**args), mini) is None
     assert hf_weight_iterator.merge_lora_scale(Namespace(**args), small) is None
+    # When a family disables adapter serving, --lora-train-only falls back to syncing merged weights.
+    monkeypatch.setitem(
+        hf_lora_targets._HF_LORA_MODELS,
+        "inkling2_loop",
+        replace(hf_lora_targets._INKLING2, engine_serves_adapters=False),
+    )
+    assert hf_weight_iterator.merge_lora_scale(Namespace(**args), mini) == 2.0
     assert hf_weight_iterator.merge_lora_scale(Namespace(**args | {"lora_train_only": False}), mini) is None
     assert hf_weight_iterator.merge_lora_scale(Namespace(**args | {"lora_rank": 0}), mini) is None
 
@@ -335,3 +346,91 @@ def test_the_adapter_checkpoint_layout_probes_the_engine_schema(tmp_path, one_ra
     assert shapes["model.llm.layers.2.mlp.experts.w2.lora_B"] == (1, _D, _RANK)
     assert shapes["model.llm.unembed.lora_B"] == (TEXT_CONFIG["vocab_size"], _RANK)
     assert sum(piece.local_elements.numel() for piece in mapping.pieces) == sum(p.numel() for p in params.values())
+
+
+def test_gradient_checkpointing_uses_model_native_activation_checkpoint(tmp_path, one_rank_group):
+    """Inkling2 blocks return (list[Tensor], Tensor), so --gradient-checkpointing must use model-native AC."""
+    from types import SimpleNamespace
+
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+    from miles.backends.torchtitan_utils.models.inkling2.model import Inkling2Model
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    config = model_config(ckpt)
+    args = SimpleNamespace(
+        lora_rank=16,
+        lora_alpha=16.0,
+        lora_dropout=0.0,
+        lora_adapter_path=None,
+        lora_adapter_targets=["model.llm.layers.*.attn.wq_du"],
+        hf_lora_targets=["model.llm.layers.*.attn.wq_du"],
+        experts_shared_outer_loras=True,
+        backend=SimpleNamespace(
+            optimizer="adam",
+            lr=5e-5,
+            lr_decay_style="constant",
+            lr_warmup_iters=0,
+            lr_warmup_fraction=None,
+            weight_decay=0.0,
+            adam_beta1=0.9,
+            adam_beta2=0.98,
+            adam_eps=1e-8,
+            muon_momentum=0.95,
+            titan_model_name="inkling2",
+            titan_model_flavor="looped",
+            seq_length=128,
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            expert_model_parallel_size=1,
+            context_parallel_size=1,
+            dp_replicate_size=1,
+            world_size=1,
+            gradient_checkpointing=True,
+            optimizer_cpu_offload=False,
+            titan_fsdp_reduce_dtype="float32",
+            titan_row_norm_projection=False,
+            save=None,
+            load=None,
+            seed=42,
+            no_load_optim=False,
+            no_load_rng=False,
+            no_save_optim=False,
+            bf16=True,
+            fp16=False,
+            fsdp_state_dict_cpu_offload=True,
+            keep_fp32_master=True,
+            clip_grad=1.0,
+            lr_warmup_init=0.0,
+            min_lr=0.0,
+            lr_decay_iters=None,
+            lr_wsd_decay_iters=None,
+            lr_wsd_decay_style=None,
+            use_checkpoint_lr_scheduler=True,
+            override_lr_scheduler=False,
+            warmup_ratio=0.03,
+            titan_fsdp_gather_once=False,
+            calculate_per_token_loss=False,
+            mtp_num_layers=None,
+            mtp_loss_scaling_factor=0.2,
+            mtp_detach_heads=True,
+            deterministic_mode=False,
+            global_batch_size=4,
+            micro_batch_size=1,
+        ),
+        global_batch_size=4,
+        micro_batch_size=1,
+        rollout_batch_size=2,
+        n_samples_per_prompt=2,
+        offload_train=False,
+        save_hf=None,
+        eval_uses_snapshots=False,
+        eval_hf_dir=None,
+        multi_lora=False,
+    )
+    trainer_cfg = build_trainer_config(
+        args, hf_assets_path=str(ckpt), lr_total_steps=2, dump_subdir="actor", with_lora=True
+    )
+    assert isinstance(trainer_cfg.model, Inkling2Model.Config)
+    assert trainer_cfg.model.activation_checkpoint is True
+    assert trainer_cfg.activation_remat is None

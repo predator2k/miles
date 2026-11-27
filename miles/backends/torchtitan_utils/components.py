@@ -1,3 +1,4 @@
+import inspect
 import logging
 from dataclasses import dataclass
 
@@ -20,10 +21,17 @@ class TiedCheckpointManager(CheckpointManager):
 
         assert self.sd_adapter is not None
         state_dict = self._flattened_model_states_sd(states)
+        load_kwargs = (
+            {"in_place_load": True}
+            if "in_place_load" in inspect.signature(self.sd_adapter.to_hf).parameters
+            and "in_place_load" in inspect.signature(self.sd_adapter.from_hf).parameters
+            else {}
+        )
         # LoRA adapters have no HF checkpoint tensors; they keep their init
         hf_state = self.sd_adapter.to_hf(
             {k: v for k, v in state_dict.items() if not lora_names.is_adapter_key(k)},
             to_quantized_layout=from_quantized,
+            **load_kwargs,
         )
         if self.sd_adapter.fqn_to_index_mapping:
             available = set(self.sd_adapter.fqn_to_index_mapping)
@@ -36,4 +44,6 @@ class TiedCheckpointManager(CheckpointManager):
                 hf_state = {k: v for k, v in hf_state.items() if k in available}
 
         dcp.load(hf_state, storage_reader=self.sd_adapter.get_hf_storage_reader(checkpoint_id, from_quantized))
-        states[MODEL].load_state_dict(self.sd_adapter.from_hf(hf_state, is_quantized_layout=from_quantized))
+        states[MODEL].load_state_dict(
+            self.sd_adapter.from_hf(hf_state, is_quantized_layout=from_quantized, **load_kwargs)
+        )

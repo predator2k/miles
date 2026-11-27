@@ -168,3 +168,27 @@ def test_row_norm_projection_restores_the_norms_recorded_at_the_first_call(tmp_p
     torch.testing.assert_close(projected.norm(dim=-1), before["wq"])
     torch.testing.assert_close(experts.norm(dim=-1), before["experts"])
     assert torch.equal(untouched, untouched_after_step)
+
+
+def test_state_dict_adapter_in_place_load_avoids_w13_copy_and_matches_standard(tmp_path):
+    config, model = random_model(tmp_path)
+    adapter = config._owner.state_dict_adapter_cls(config, str(tmp_path))
+    expected_state = {k: v.detach().clone() for k, v in _trained_state(model).items()}
+    expected_hf = adapter.to_hf(expected_state)
+
+    # Simulate an uninitialized model state that DCP overwrites in-place.
+    live_state = {k: torch.zeros_like(v) for k, v in expected_state.items()}
+    w13_key = "layers.0.feed_forward.routed_experts.w13.weight"
+    w13_hf_key = "model.llm.layers.0.mlp.experts.w13_weight"
+    orig_ptr = live_state[w13_key].data_ptr()
+
+    hf_target = adapter.to_hf(live_state, in_place_load=True)
+    assert hf_target[w13_hf_key].data_ptr() == orig_ptr
+    for k, target in hf_target.items():
+        target.copy_(expected_hf[k])
+
+    restored = adapter.from_hf(hf_target, in_place_load=True)
+    assert restored[w13_key].data_ptr() == orig_ptr
+    assert restored[w13_key].is_contiguous()
+    assert restored.keys() == expected_state.keys()
+    assert all(torch.equal(restored[k], expected_state[k]) for k in expected_state)

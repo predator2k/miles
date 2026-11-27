@@ -306,11 +306,16 @@ def test_lora_flags_torchtitan_cannot_honor_are_rejected(tmp_path, monkeypatch):
     mini = write_checkpoint_config(tmp_path / "mini")
     small = write_checkpoint_config(tmp_path / "small", model_type="inkling2")
     validate_torchtitan_args(_args(lora_rank=8, hf_checkpoint=str(qwen3)))
-    # SGLang serves Inkling 2 Small's adapters, not the looped Mini's: Mini syncs merged weights instead
+    # SGLang serves adapters for both Inkling 2 Small and the looped Inkling 2 Mini;
+    # a model whose rollout engine cannot serve adapters must pass --lora-train-only.
     validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=small))
+    validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini))
     validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini, lora_train_only=True))
+    monkeypatch.setattr(arguments, "_engine_serves_adapters", lambda _ckpt: False)
     with pytest.raises(ValueError, match="no LoRA path.*--lora-train-only"):
         validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini))
+    monkeypatch.undo()
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="qwen3 / inkling2 only"):
         validate_torchtitan_args(_args(lora_rank=8, titan_model_name="glm5_next"))
     with pytest.raises(ValueError, match="use --optimizer adam with LoRA"):
@@ -966,9 +971,13 @@ def test_sleep_and_wake_leave_cpu_offloaded_training_state_on_the_host(monkeypat
         monkeypatch.setattr(module, "clear_memory", lambda: None)
         monkeypatch.setattr(module, "print_memory", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(module, "get_gloo_group", lambda: None)
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(titan_actor, "checkpoint_cache_released", lambda _trainer: nullcontext())
     actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
     actor.args = SimpleNamespace(offload_train=True, backend=SimpleNamespace(optimizer_cpu_offload=cpu_offload))
     actor.model_parts, actor.optimizers = [], []
+    actor.trainer = SimpleNamespace()
 
     actor.sleep()
     actor.wake_up()

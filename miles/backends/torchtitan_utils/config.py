@@ -486,6 +486,9 @@ def build_trainer_config(
     trained_model = (
         model if platforms.current_platform.trains_multimodal_encoders else _without_multimodal_encoders(model)
     )
+    use_model_ac = hasattr(trained_model, "activation_checkpoint")
+    if args.backend.gradient_checkpointing and use_model_ac:
+        trained_model.activation_checkpoint = True
     return TitanTrainer.Config(
         model=trained_model,
         checkpoint_model=model,
@@ -506,7 +509,7 @@ def build_trainer_config(
         ),
         optim=_optim_config(args, trained_model, parallelism),
         checkpointer=_checkpointer_config(args, dump_subdir=dump_subdir, with_lora=with_lora),
-        activation_remat=FullActivationRematConfig() if args.backend.gradient_checkpointing else None,
+        activation_remat=FullActivationRematConfig() if (args.backend.gradient_checkpointing and not use_model_ac) else None,
         loss=RLLossAdapter.Config(),
         debug=DebugConfig(seed=args.backend.seed, distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
